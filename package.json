@@ -3,11 +3,26 @@
   "version": "0.2.0",
   "description": "Named model, thinking, and provider presets for the Pi coding agent.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ssh352/pi-profiles.git"
+  },
   "type": "module",
-  "keywords": ["pi-package", "pi-extension", "profiles"],
-  "files": ["index.js", "README.md", "CHANGELOG.md", "LICENSE"],
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "profiles"
+  ],
+  "files": [
+    "index.js",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
   "pi": {
-    "extensions": ["./index.js"]
+    "extensions": [
+      "./index.js"
+    ]
   },
   "scripts": {
     "test": "node --test test/"
