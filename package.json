@@ -1,6 +1,6 @@
 {
   "name": "@ssh352/pi-profiles",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Named model, thinking, and provider presets for the Pi coding agent.",
   "license": "MIT",
   "repository": {
