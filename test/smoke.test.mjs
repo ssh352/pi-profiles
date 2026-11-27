@@ -368,3 +368,184 @@ test("resume keeps the session's own provider visible", { skip, timeout: 120_000
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// A provider with more models than the profile lists, a nested provider whose
+// ids contain slashes, and a profile whose thinking level is not offered.
+async function modelsFixture() {
+  const dir = await mkdtemp(join(tmpdir(), "pi-profiles-test-"));
+  const provider = (ids) => ({ baseUrl, api: "openai-completions", apiKey: "test", models: ids.map((id) => ({ id, reasoning: true })) });
+  await writeFile(
+    join(dir, "models.json"),
+    JSON.stringify({ providers: { pc: provider(["pc-one", "pc-two", "pc-three"]), pn: provider(["anthropic/claude-nested"]) } }),
+  );
+  await writeFile(
+    join(dir, "profile-presets.json"),
+    JSON.stringify({
+      narrow: {
+        model: "pc/pc-one",
+        thinking: "high",
+        models: [
+          { id: "pc-one", thinkingLevels: ["off", "high"], defaultThinking: "high" },
+          { id: "pc-two", thinkingLevels: ["off", "low", "high"], defaultThinking: "low" },
+        ],
+      },
+      nested: {
+        model: "pn/anthropic/claude-nested",
+        models: [{ id: "anthropic/claude-nested", thinkingLevels: ["off", "high"], defaultThinking: "high" }],
+      },
+      plain: { model: "pc/pc-three" },
+      ghost: {
+        model: "pc/ghost",
+        models: [{ id: "ghost", thinkingLevels: ["off"], defaultThinking: "off" }],
+      },
+    }),
+  );
+  return dir;
+}
+
+test("narrows the provider to the profile's models", { skip }, async () => {
+  const dir = await modelsFixture();
+  try {
+    const { code, stdout, stderr } = await run(dir, ["--profile", "narrow", "--list-models"]);
+    assert.equal(code, 0, stderr);
+    assert.match(stdout, /pc-one/);
+    assert.match(stdout, /pc-two/);
+    assert.doesNotMatch(stdout, /pc-three/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("applies the profile's thinking and each model's default", { skip, timeout: 120_000 }, async () => {
+  const dir = await modelsFixture();
+  const rpc = startRpc(dir, ["--profile", "narrow"]);
+  try {
+    const startup = await until(async () => {
+      const state = await rpc.request("get_state");
+      return state.model.id === "pc-one" && state.thinkingLevel === "high" ? state : undefined;
+    });
+    assert.equal(startup?.thinkingLevel, "high");
+    assert.deepEqual(await availableModels(rpc), ["pc/pc-one", "pc/pc-two"]);
+
+    await rpc.request("set_model", { provider: "pc", modelId: "pc-two" });
+    const switched = await until(async () => {
+      const state = await rpc.request("get_state");
+      return state.model.id === "pc-two" && state.thinkingLevel === "low" ? state : undefined;
+    });
+    assert.equal(switched?.thinkingLevel, "low");
+  } finally {
+    rpc.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("offers only the levels the profile lists", { skip, timeout: 120_000 }, async () => {
+  const dir = await modelsFixture();
+  const rpc = startRpc(dir, ["--profile", "narrow"]);
+  try {
+    await until(async () => {
+      const state = await rpc.request("get_state");
+      return state.model.id === "pc-one" && state.thinkingLevel === "high" ? state : undefined;
+    });
+    const seen = new Set();
+    for (let step = 0; step < 5; step++) {
+      await rpc.request("cycle_thinking_level");
+      seen.add((await rpc.request("get_state")).thinkingLevel);
+    }
+    assert.deepEqual([...seen].sort(), ["high", "off"]);
+  } finally {
+    rpc.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("rejects a thinking level the startup model does not offer", { skip }, async () => {
+  const dir = await modelsFixture();
+  await writeFile(
+    join(dir, "profile-presets.json"),
+    JSON.stringify({
+      unoffered: {
+        model: "pc/pc-one",
+        thinking: "low",
+        models: [{ id: "pc-one", thinkingLevels: ["off", "high"], defaultThinking: "high" }],
+      },
+    }),
+  );
+  try {
+    const { code, stderr } = await run(dir, ["--profile", "unoffered", "-p", "hi"]);
+    assert.equal(code, 1);
+    assert.match(stderr, /Thinking level "low" for "unoffered" is not offered by "pc-one"/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("/profile narrows a profiled session and rolls back a failed switch", { skip, timeout: 120_000 }, async () => {
+  const dir = await modelsFixture();
+  const rpc = startRpc(dir, ["--profile", "plain"]);
+  try {
+    assert.deepEqual(await until(async () => {
+      const models = await availableModels(rpc);
+      return models.length === 3 ? models : undefined;
+    }), ["pc/pc-one", "pc/pc-three", "pc/pc-two"]);
+
+    await rpc.request("prompt", { message: "/profile narrow" });
+    const switched = await until(async () => {
+      const current = await rpc.request("get_state");
+      return current.model.id === "pc-one" ? current : undefined;
+    });
+    assert.equal(switched?.thinkingLevel, "high");
+    assert.deepEqual(await availableModels(rpc), ["pc/pc-one", "pc/pc-two"]);
+    await rpc.request("set_model", { provider: "pc", modelId: "pc-two" });
+    const defaults = await until(async () => {
+      const current = await rpc.request("get_state");
+      return current.model.id === "pc-two" && current.thinkingLevel === "low" ? current : undefined;
+    });
+    assert.equal(defaults?.thinkingLevel, "low");
+
+    // The preset's model does not exist: the switch fails and the previous scope comes back.
+    await rpc.request("prompt", { message: "/profile ghost" });
+    const failed = await until(async () => {
+      const current = await rpc.request("get_state");
+      return current.model.id === "pc-two" ? current : undefined;
+    });
+    assert.equal(failed?.thinkingLevel, "low");
+    assert.deepEqual(await availableModels(rpc), ["pc/pc-one", "pc/pc-two"]);
+  } finally {
+    rpc.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("--thinking wins over the profile's thinking across /new", { skip, timeout: 120_000 }, async () => {
+  const dir = await modelsFixture();
+  const rpc = startRpc(dir, ["--profile", "narrow", "--thinking", "off"]);
+  try {
+    const startup = await until(async () => {
+      const current = await rpc.request("get_state");
+      return current.model.id === "pc-one" && current.thinkingLevel === "off" ? current : undefined;
+    });
+    assert.equal(startup?.thinkingLevel, "off");
+    await rpc.request("new_session");
+    const reapplied = await until(async () => {
+      const current = await rpc.request("get_state");
+      return current.model.id === "pc-one" && current.thinkingLevel === "off" ? current : undefined;
+    });
+    assert.equal(reapplied?.thinkingLevel, "off");
+    assert.deepEqual(await availableModels(rpc), ["pc/pc-one", "pc/pc-two"]);
+  } finally {
+    rpc.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("accepts a nested provider id in the model list", { skip }, async () => {
+  const dir = await modelsFixture();
+  try {
+    const { code, stdout, stderr } = await run(dir, ["--profile", "nested", "-p", "hi"]);
+    assert.equal(code, 0, stderr);
+    assert.match(stdout, /MOCK-OK anthropic\/claude-nested/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

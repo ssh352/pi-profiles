@@ -23,6 +23,16 @@ Use model IDs from `pi --list-models`. Pi resolves models and credentials from
 its usual configuration. Omitting `thinking` leaves Pi's configured level in
 place, clamped to what the selected model supports.
 
+An optional `models` array narrows the profile's provider to the listed model
+IDs. Each entry has an `id` — the model ID without the provider prefix, which
+for a nested provider such as `openrouter/anthropic/claude-sonnet-4` keeps the
+remaining slashes — plus `thinkingLevels` and `defaultThinking`. The list must
+include the profile's startup model. Pi offers only the levels supported by both
+the list and the provider. `ultra` can be saved in `thinkingLevels` for catalogs
+that publish it, but Pi 1.6 cannot select it. A profile's `thinking` overrides
+`defaultThinking` for its startup model, and must be one of that model's
+`thinkingLevels`. A provider's image and classifier models stay available.
+
 ```sh
 pi --profile gpt
 pi --profile review -p 'Review this change'

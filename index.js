@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { getAgentDir, parseArgs } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, ModelRegistry, ModelRuntime, parseArgs } from "@earendil-works/pi-coding-agent";
 
 const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const catalogThinkingLevels = [...thinkingLevels, "ultra"];
 
 async function readProfiles() {
   const file = join(getAgentDir(), "profile-presets.json");
@@ -19,12 +20,40 @@ async function readProfiles() {
       if (preset.thinking !== undefined && !thinkingLevels.includes(preset.thinking)) {
         throw new Error(`Invalid thinking level for "${name}". Use ${thinkingLevels.join(", ")}.`);
       }
+      if (preset.models !== undefined) {
+        if (!Array.isArray(preset.models)) {
+          throw new Error(`Invalid model list or thinking levels for "${name}".`);
+        }
+        if (!preset.models.every((entry) =>
+          entry && isModelId(entry.id) &&
+          Array.isArray(entry.thinkingLevels) &&
+          entry.thinkingLevels.every((level) => catalogThinkingLevels.includes(level)) &&
+          entry.thinkingLevels.some((level) => thinkingLevels.includes(level)) &&
+          thinkingLevels.includes(entry.defaultThinking) && entry.thinkingLevels.includes(entry.defaultThinking)
+        )) {
+          throw new Error(`Invalid model list or thinking levels for "${name}".`);
+        }
+        const ids = new Set(preset.models.map(({ id }) => id));
+        const startup = preset.model.slice(preset.model.indexOf("/") + 1);
+        if (ids.size !== preset.models.length || !ids.has(startup)) {
+          throw new Error(`The model list for "${name}" must include its default model and contain unique IDs.`);
+        }
+        // Pi masks levels absent from this list, so the profile's own level must be offered.
+        const startupEntry = preset.models.find(({ id }) => id === startup);
+        if (preset.thinking !== undefined && !startupEntry.thinkingLevels.includes(preset.thinking)) {
+          throw new Error(`Thinking level "${preset.thinking}" for "${name}" is not offered by "${startup}".`);
+        }
+      }
     }
     return profiles;
   } catch (error) {
     if (error.code === "ENOENT") throw new Error(`Create ${file} to define your profiles.`);
     throw new Error(`Cannot load ${file}. ${error.message}`);
   }
+}
+
+function isModelId(id) {
+  return typeof id === "string" && id.length > 0 && !/\s/.test(id) && !id.startsWith("/") && !id.endsWith("/");
 }
 
 function getPreset(profiles, name) {
@@ -38,17 +67,62 @@ function getPresetProvider(preset) {
   return preset.model.split("/", 1)[0];
 }
 
+function getPresetThinking(preset, model) {
+  if (preset.model === `${model.provider}/${model.id}` && preset.thinking !== undefined) return preset.thinking;
+  return preset.models?.find(({ id }) => id === model.id)?.defaultThinking;
+}
+
 export default async function (pi) {
   const cli = parseArgs(process.argv.slice(2));
   const hiddenProviders = new Set();
+  let filteredProvider;
+  let activePreset;
   let startupFailed = false;
   pi.registerFlag("profile", { type: "string", description: "Select a model, thinking, and provider preset" });
 
   function showProvider(provider) {
-    if (hiddenProviders.has(provider)) {
+    if (hiddenProviders.has(provider) || filteredProvider === provider) {
       pi.unregisterProvider(provider);
       hiddenProviders.delete(provider);
+      if (filteredProvider === provider) filteredProvider = undefined;
     }
+  }
+
+  function scopeProfile(profiles, preset, registry, currentModel) {
+    const provider = getPresetProvider(preset);
+    if (filteredProvider !== undefined) showProvider(filteredProvider);
+    showProvider(provider);
+    if (preset.models) {
+      const models = [];
+      const seen = new Set();
+      for (const entry of preset.models) {
+        const model = registry.find(provider, entry.id);
+        if (!model || seen.has(model.id)) continue;
+        const thinkingLevelMap = { ...model.thinkingLevelMap };
+        for (const level of catalogThinkingLevels) {
+          if (!entry.thinkingLevels.includes(level)) thinkingLevelMap[level] = null;
+        }
+        models.push({ ...model, thinkingLevelMap });
+        seen.add(model.id);
+      }
+      if (currentModel?.provider === provider && !seen.has(currentModel.id)) {
+        models.push(currentModel);
+        seen.add(currentModel.id);
+      }
+      // The registered list replaces the provider's catalog, so keep its non-chat models.
+      for (const model of [...registry.getModelsOfType("image", provider), ...registry.getModelsOfType("classifier", provider)]) {
+        if (seen.has(model.id)) continue;
+        models.push(model);
+        seen.add(model.id);
+      }
+      // Without the startup model the profile cannot be applied; leave the catalog alone and
+      // let selectProfile report it, instead of registering an empty provider.
+      if (models.some(({ id }) => id === preset.model.slice(preset.model.indexOf("/") + 1))) {
+        pi.registerProvider(provider, { models });
+        filteredProvider = provider;
+      }
+    }
+    scopeProviders(profiles, provider, currentModel?.provider);
   }
 
   function scopeProviders(profiles, ...activeProviders) {
@@ -77,10 +151,10 @@ export default async function (pi) {
 
     const thinking = (startup ? cli.thinking : undefined)
       ?? cliModel?.match(/:(off|minimal|low|medium|high|xhigh|max)$/)?.[1]
-      ?? preset.thinking;
+      ?? getPresetThinking(preset, model);
 
-    // Pi has already selected and authenticated the model when --model is present.
-    if (!cliModel && !await pi.setModel(model)) {
+    // A scoped model carries the profile's updated thinking levels.
+    if ((!cliModel || preset.models) && !await pi.setModel(model)) {
       throw new Error(`No credentials available for "${preset.model}".`);
     }
     if (thinking !== undefined) pi.setThinkingLevel(thinking);
@@ -95,9 +169,11 @@ export default async function (pi) {
       const preset = getPreset(profiles, name);
       // Pi rebuilds the runtime on /new and drops the profile's model, so re-apply it.
       const reapply = event.reason === "startup" || event.reason === "new";
+      scopeProfile(profiles, preset, ctx.modelRegistry, reapply ? undefined : ctx.model);
+      // setModel fires model_select; keep the handler from applying a stale preset.
+      activePreset = undefined;
       if (reapply) await selectProfile(ctx, preset, name, reapply);
-      // On resume and fork the session keeps its own model; keep both providers visible.
-      scopeProviders(profiles, ctx.model?.provider, getPresetProvider(preset));
+      activePreset = preset;
     } catch (error) {
       if (ctx.hasUI) {
         ctx.ui.notify(error.message, "error");
@@ -115,6 +191,13 @@ export default async function (pi) {
   pi.on("session_shutdown", (event) => {
     if (event.reason !== "reload") return;
     for (const provider of hiddenProviders) showProvider(provider);
+    if (filteredProvider !== undefined) showProvider(filteredProvider);
+  });
+
+  pi.on("model_select", ({ model }) => {
+    if (!activePreset?.models || model.provider !== getPresetProvider(activePreset)) return;
+    const thinking = getPresetThinking(activePreset, model);
+    if (thinking !== undefined) pi.setThinkingLevel(thinking);
   });
 
   // Print mode still processes queued prompts after ctx.shutdown().
@@ -132,12 +215,20 @@ export default async function (pi) {
         if (!name) return;
         const preset = getPreset(profiles, name);
         const scoped = typeof pi.getFlag("profile") === "string";
-        if (scoped) showProvider(getPresetProvider(preset));
+        const previousPreset = activePreset;
         try {
+          if (scoped) scopeProfile(profiles, preset, ctx.modelRegistry);
+          activePreset = undefined;
           await selectProfile(ctx, preset, name);
-        } finally {
-          if (scoped) scopeProviders(profiles, ctx.model?.provider);
+        } catch (error) {
+          activePreset = previousPreset;
+          if (scoped) {
+            if (previousPreset) scopeProfile(profiles, previousPreset, ctx.modelRegistry, ctx.model);
+            else scopeProviders(profiles, ctx.model?.provider);
+          }
+          throw error;
         }
+        if (scoped) activePreset = preset;
         ctx.ui.notify(`${name} · ${preset.model} · ${pi.getThinkingLevel()}`, "info");
       } catch (error) {
         ctx.ui.notify(error.message, "error");
@@ -151,7 +242,12 @@ export default async function (pi) {
     try {
       const profiles = await readProfiles();
       const preset = getPreset(profiles, listedProfile);
-      scopeProviders(profiles, getPresetProvider(preset));
+      if (preset.models) {
+        const registry = new ModelRegistry(await ModelRuntime.create());
+        scopeProfile(profiles, preset, registry);
+      } else {
+        scopeProviders(profiles, getPresetProvider(preset));
+      }
     } catch (error) {
       // --list-models still prints the full catalog and exits; report the problem plainly.
       console.error(error.message);
