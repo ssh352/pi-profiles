@@ -23,6 +23,14 @@ Use model IDs from `pi --list-models`. Pi resolves models and credentials from
 its usual configuration. Omitting `thinking` leaves Pi's configured level in
 place, clamped to what the selected model supports.
 
+Set `"activationTimestamp": true` on a profile for a local gateway that needs
+the time of explicit selection. Launching with `--profile` or selecting it via
+`/profile` records Unix seconds in the session and sends them in
+`X-Profile-Activated-At` for that model. Selecting the same profile again
+refreshes the time. Resuming without a launch profile restores the saved time.
+Reloads, forks and `/new` do not grant a fresh activation. The timestamp is
+client metadata and carries no authentication.
+
 An optional `models` array narrows the profile's provider to the listed model
 IDs. Each entry has an `id` — the model ID without the provider prefix, which
 for a nested provider such as `openrouter/anthropic/claude-sonnet-4` keeps the

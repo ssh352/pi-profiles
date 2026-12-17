@@ -36,7 +36,7 @@ before(async () => {
       try {
         model = JSON.parse(body).model ?? model;
       } catch {}
-      requests.push({ url: request.url, model });
+      requests.push({ url: request.url, model, activated: request.headers["x-profile-activated-at"] });
       const chunk = (delta, finish) =>
         `data: ${JSON.stringify({
           id: "chatcmpl-test",
@@ -546,6 +546,100 @@ test("accepts a nested provider id in the model list", { skip }, async () => {
     assert.equal(code, 0, stderr);
     assert.match(stdout, /MOCK-OK anthropic\/claude-nested/);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit profile selection renews the activation, implicit resume preserves it", { skip, timeout: 120_000 }, async () => {
+  const dir = await fixture();
+  let rpc;
+  try {
+    await writeFile(join(dir, "profile-presets.json"), JSON.stringify({
+      a: { model: "pa/pa-one" }, b: { model: "pb/pb-one", activationTimestamp: true },
+    }));
+    const first = await run(dir, ["--profile", "b", "-p", "hi"]);
+    assert.equal(first.code, 0, first.stderr);
+    const activation = requests.at(-1).activated;
+    assert.match(activation, /^\d{10}$/);
+    const [path] = await findSessionFiles(join(dir, "sessions"));
+    assert.ok(path);
+    await new Promise((resolve) => setTimeout(resolve, 1050));
+    rpc = startRpc(dir, ["--session", path]);
+    async function send() {
+      const from = rpc.mark();
+      await rpc.request("prompt", { message: "hi" });
+      await rpc.waitFor((e) => e.type === "agent_settled", from);
+      return requests.at(-1);
+    }
+    assert.equal((await send()).activated, activation);
+    await rpc.request("prompt", { message: "/profile b" });
+    assert.ok(Number((await send()).activated) > Number(activation));
+    await rpc.request("prompt", { message: "/profile a" });
+    const next = await send();
+    assert.equal(next.model, "pa-one");
+    assert.equal(next.activated, undefined);
+    rpc.stop();
+    const renewed = await run(dir, ["--session", path, "--profile", "b", "-p", "hi"]);
+    assert.equal(renewed.code, 0, renewed.stderr);
+    assert.ok(Number(requests.at(-1).activated) > Number(activation));
+  } finally {
+    rpc?.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("tree navigation restores the branch activation and preserves a later clear on reload", { skip, timeout: 120_000 }, async () => {
+  const dir = await fixture();
+  let rpc;
+  try {
+    await writeFile(join(dir, "profile-presets.json"), JSON.stringify({
+      plain: { model: "pa/pa-one" },
+      timed: { model: "pa/pa-one", activationTimestamp: true },
+    }));
+    // Expose tree navigation and reload through extension commands in RPC mode.
+    const commands = join(dir, "tree-commands.js");
+    await writeFile(commands, `
+      export default function (pi) {
+        pi.registerCommand("test-tree", {
+          async handler(index, ctx) {
+            const replies = ctx.sessionManager.getEntries().filter(e => e.message?.role === "assistant");
+            await ctx.navigateTree(replies[Number(index)].id, { summarize: false });
+          },
+        });
+        pi.registerCommand("test-reload", { handler: (_, ctx) => ctx.reload() });
+      }
+    `);
+    rpc = startRpc(dir, ["-e", commands, "--model", "pa/pa-one"]);
+    async function send() {
+      const from = rpc.mark();
+      const count = requests.length;
+      await rpc.request("prompt", { message: "hi" });
+      await rpc.waitFor((e) => e.type === "agent_settled", from);
+      assert.ok(requests.length > count);
+      assert.equal(requests.at(-1).model, "pa-one");
+      return requests.at(-1).activated;
+    }
+
+    assert.equal(await send(), undefined);
+    await rpc.request("prompt", { message: "/profile timed" });
+    const activated = await send();
+    assert.match(activated, /^\d{10}$/);
+
+    await rpc.request("prompt", { message: "/test-tree 0" });
+    const beforeSelection = await send();
+    await rpc.request("prompt", { message: "/test-reload" });
+    await rpc.request("prompt", { message: "/test-tree 1" });
+    const afterSelection = await send();
+    await rpc.request("prompt", { message: "/profile plain" });
+    await rpc.request("prompt", { message: "/test-reload" });
+    const afterClear = await send();
+
+    assert.deepEqual(
+      { beforeSelection, afterSelection, afterClear },
+      { beforeSelection: undefined, afterSelection: activated, afterClear: undefined },
+    );
+  } finally {
+    rpc?.stop();
     await rm(dir, { recursive: true, force: true });
   }
 });

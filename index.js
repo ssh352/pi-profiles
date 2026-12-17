@@ -20,6 +20,9 @@ async function readProfiles() {
       if (preset.thinking !== undefined && !thinkingLevels.includes(preset.thinking)) {
         throw new Error(`Invalid thinking level for "${name}". Use ${thinkingLevels.join(", ")}.`);
       }
+      if (preset.activationTimestamp !== undefined && typeof preset.activationTimestamp !== "boolean") {
+        throw new Error(`Profile "${name}" needs a boolean activationTimestamp.`);
+      }
       if (preset.models !== undefined) {
         if (!Array.isArray(preset.models)) {
           throw new Error(`Invalid model list or thinking levels for "${name}".`);
@@ -78,6 +81,25 @@ export default async function (pi) {
   let filteredProvider;
   let activePreset;
   let startupFailed = false;
+  let activation;
+  const entryType = "pi-profiles.activation";
+
+  // Only an explicit selection starts a new interval. Forks copy branch entries
+  // but have a different session ID. A plain resume can restore the original time.
+  function recordSelection(ctx, preset) {
+    if (!activation && !preset.activationTimestamp) return;
+    activation = preset.activationTimestamp
+      ? { sessionId: ctx.sessionManager.getSessionId(), model: preset.model, at: Math.floor(Date.now() / 1000) }
+      : undefined;
+    pi.appendEntry(entryType, activation ?? null);
+  }
+
+  pi.on("before_provider_headers", ({ headers }, ctx) => {
+    if (!activation || activation.model !== `${ctx.model?.provider}/${ctx.model?.id}`) return;
+    if (activation.sessionId !== ctx.sessionManager.getSessionId()) return;
+    headers["x-profile-activated-at"] = String(activation.at);
+  });
+
   pi.registerFlag("profile", { type: "string", description: "Select a model, thinking, and provider preset" });
 
   function showProvider(provider) {
@@ -160,7 +182,16 @@ export default async function (pi) {
     if (thinking !== undefined) pi.setThinkingLevel(thinking);
   }
 
+  function restoreActivation(ctx) {
+    const saved = ctx.sessionManager.getBranch().findLast((e) => e.type === "custom" && e.customType === entryType)?.data;
+    activation = saved?.sessionId === ctx.sessionManager.getSessionId() && Number.isSafeInteger(saved?.at)
+      ? saved : undefined;
+  }
+
+  pi.on("session_tree", (_, ctx) => restoreActivation(ctx));
+
   pi.on("session_start", async (event, ctx) => {
+    restoreActivation(ctx);
     const name = pi.getFlag("profile");
     if (typeof name !== "string") return;
 
@@ -173,6 +204,7 @@ export default async function (pi) {
       // setModel fires model_select; keep the handler from applying a stale preset.
       activePreset = undefined;
       if (reapply) await selectProfile(ctx, preset, name, reapply);
+      if (event.reason === "startup") recordSelection(ctx, preset);
       activePreset = preset;
     } catch (error) {
       if (ctx.hasUI) {
@@ -228,6 +260,7 @@ export default async function (pi) {
           }
           throw error;
         }
+        recordSelection(ctx, preset);
         if (scoped) activePreset = preset;
         ctx.ui.notify(`${name} · ${preset.model} · ${pi.getThinkingLevel()}`, "info");
       } catch (error) {
