@@ -31,6 +31,20 @@ refreshes the time. Resuming without a launch profile restores the saved time.
 Reloads, forks and `/new` do not grant a fresh activation. The timestamp is
 client metadata and carries no authentication.
 
+For detached reviewers, Pi Profiles exports `model:timestamp` in
+`PI_PROFILE_ACTIVATION_<suffix>`. A provider header command derives the
+suffix from the child's `PI_SUBAGENT_PARENT_SESSION`:
+
+- For IDs containing only lowercase hex digits and hyphens (including
+  generated UUIDs), replace each hyphen with an underscore.
+- For every other ID, use an uppercase `X` followed by the lowercase hex
+  encoding of the ID's UTF-8 bytes. For example, `a-b` maps to `a_b`,
+  while `a_b` maps to `X615f62`.
+
+Split the value at its final colon and forward the timestamp only when the
+entire model name matches. A child inherits a snapshot at launch. Changing
+the parent profile affects future launches only.
+
 An optional `models` array narrows the profile's provider to the listed model
 IDs. Each entry has an `id` — the model ID without the provider prefix, which
 for a nested provider such as `openrouter/anthropic/claude-sonnet-4` keeps the

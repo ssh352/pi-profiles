@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+- Detached reviewers can forward the original profile activation timestamp for a matching parent session and model, including sessions created with `--session-id`.
+
 ## 0.4.0
 
 - Set `status` on a profile to show its name once beside the model in Pi's terminal footer, with an optional theme color.

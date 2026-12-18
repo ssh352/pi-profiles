@@ -136,13 +136,29 @@ export default async function (pi) {
     }
   }
 
+  // Detached Pi reviewers inherit the environment and their parent session ID.
+  // Export the original selection time, never the child launch time.
+  let activationKey;
+  function setActivation(value) {
+    if (activationKey) delete process.env[activationKey];
+    activationKey = undefined;
+    activation = value;
+    if (value) {
+      // Keep generated UUID keys compatible. X is outside the legacy hex alphabet.
+      const id = value.sessionId;
+      const suffix = /^[a-f0-9-]+$/.test(id) ? id.replaceAll("-", "_") : "X" + Buffer.from(id, "utf8").toString("hex");
+      activationKey = "PI_PROFILE_ACTIVATION_" + suffix;
+      process.env[activationKey] = value.model + ":" + value.at;
+    }
+  }
+
   // Only an explicit selection starts a new interval. Forks copy branch entries
   // but have a different session ID. A plain resume can restore the original time.
   function recordSelection(ctx, preset) {
     if (!activation && !preset.activationTimestamp) return;
-    activation = preset.activationTimestamp
+    setActivation(preset.activationTimestamp
       ? { sessionId: ctx.sessionManager.getSessionId(), model: preset.model, at: Math.floor(Date.now() / 1000) }
-      : undefined;
+      : undefined);
     pi.appendEntry(entryType, activation ?? null);
   }
 
@@ -251,8 +267,8 @@ export default async function (pi) {
 
   function restoreActivation(ctx) {
     const saved = ctx.sessionManager.getBranch().findLast((e) => e.type === "custom" && e.customType === entryType)?.data;
-    activation = saved?.sessionId === ctx.sessionManager.getSessionId() && Number.isSafeInteger(saved?.at)
-      ? saved : undefined;
+    setActivation(saved?.sessionId === ctx.sessionManager.getSessionId() && Number.isSafeInteger(saved?.at)
+      ? saved : undefined);
   }
 
   pi.on("session_tree", (_, ctx) => {
@@ -300,6 +316,7 @@ export default async function (pi) {
   });
 
   pi.on("session_shutdown", (event, ctx) => {
+    setActivation(undefined);
     selectStatus(ctx, undefined);
     if (event.reason !== "reload") return;
     for (const provider of hiddenProviders) showProvider(provider);

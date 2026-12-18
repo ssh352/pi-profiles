@@ -563,6 +563,73 @@ test("accepts a nested provider id in the model list", { skip }, async () => {
   }
 });
 
+test("detached child inherits only its parent's original model and timestamp", { skip, timeout: 120_000 }, async (t) => {
+  const dir = await fixture();
+  try {
+    await writeFile(join(dir, "profile-presets.json"), JSON.stringify({
+      a: { model: "pa/pa-one" }, b: { model: "pb/pb-one", activationTimestamp: true },
+      beta: { model: "pb/pb-one:beta", activationTimestamp: true },
+    }));
+    const header = [
+      'id=$PI_SUBAGENT_PARENT_SESSION',
+      'case "$id" in *[!0123456789abcdef-]*) key=X$(printf %s "$id" | od -An -v -tx1 | tr -d "[:space:]");; *) key=$(printf %s "$id" | tr - _);; esac',
+      'v=$(printenv "PI_PROFILE_ACTIVATION_$key")',
+      'if [ "${v%:*}" = pb/pb-one ]; then echo "${v##*:}"; else echo 0; fi',
+    ].join("; ");
+    const provider = (...ids) => ({ baseUrl, api: "openai-completions", apiKey: "test", models: ids.map(id => ({ id })) });
+    await writeFile(join(dir, "models.json"), JSON.stringify({ providers: {
+      pa: provider("pa-one"),
+      pb: { ...provider("pb-one", "pb-one:beta"), headers: { "x-profile-activated-at": "!" + header } },
+    } }));
+    // Mirror the detached runner's parent ID and extension-free startup.
+    await writeFile(join(dir, "child.mjs"), `
+      import { execFileSync } from "node:child_process";
+      export default function(pi) {
+        pi.on("before_agent_start", (_, ctx) => {
+          const id = ctx.sessionManager.getSessionId();
+          const other = id === "a-b" ? "a_b" : "a-b";
+          for (const parent of [id, other]) {
+            execFileSync(${JSON.stringify(piBin)}, ["--no-extensions", "--no-session", "--model", "pb/pb-one", "-p", "hi"],
+              { env: { ...process.env, PI_SUBAGENT_PARENT_SESSION: parent }, timeout: 10000 });
+          }
+        });
+      }
+    `);
+    for (const id of [undefined, "team-1", "a-b", "a_b"]) {
+      await t.test(id ?? "generated UUID", async () => {
+        const sessionArgs = id ? ["--session-id", id] : [];
+        const rpc = startRpc(dir, ["-e", join(dir, "child.mjs"), "--profile", "b", ...sessionArgs]);
+        async function send() {
+          const from = rpc.mark();
+          const start = requests.length;
+          await rpc.request("prompt", { message: "hi" });
+          await rpc.waitFor((e) => e.type === "agent_settled", from);
+          return requests.slice(start).map(r => r.activated);
+        }
+        try {
+          const values = await send();
+          assert.equal(values.length, 3);
+          assert.match(values[2], /^\d{10}$/);
+          assert.deepEqual(values, [values[2], "0", values[2]]);
+          if (!id) {
+            await rpc.request("prompt", { message: "/profile beta" });
+            const mismatch = await send();
+            assert.equal(mismatch.length, 3);
+            assert.match(mismatch[2], /^\d{10}$/);
+            assert.deepEqual(mismatch, ["0", "0", mismatch[2]]);
+            await rpc.request("prompt", { message: "/profile a" });
+            assert.deepEqual(await send(), ["0", "0", undefined]);
+          }
+        } finally {
+          rpc.stop();
+        }
+      });
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("explicit profile selection renews the activation, implicit resume preserves it", { skip, timeout: 120_000 }, async () => {
   const dir = await fixture();
   let rpc;
