@@ -1,9 +1,25 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir, ModelRegistry, ModelRuntime, parseArgs } from "@earendil-works/pi-coding-agent";
+import { installProfileFooter } from "./footer.js";
 
 const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const catalogThinkingLevels = [...thinkingLevels, "ultra"];
+const statusColors = ["accent", "success", "warning", "error", "muted", "dim"];
+
+function validLabel(text) {
+  return typeof text === "string" && text.trim() && !/[\x00-\x1f\x7f-\x9f]/.test(text);
+}
+
+function validStatus(status) {
+  const object = value => value && typeof value === "object" && !Array.isArray(value);
+  const validColor = color => color === undefined || statusColors.includes(color);
+  if (!object(status) || !validColor(status.color)) return false;
+  if (status.header === undefined && status.values === undefined) return true;
+  return typeof status.header === "string" && /^[a-z0-9-]+$/i.test(status.header) &&
+    object(status.values) && Object.keys(status.values).length > 0 &&
+    Object.values(status.values).every(value => object(value) && validColor(value.color) && validLabel(value.label));
+}
 
 async function readProfiles() {
   const file = join(getAgentDir(), "profile-presets.json");
@@ -22,6 +38,9 @@ async function readProfiles() {
       }
       if (preset.activationTimestamp !== undefined && typeof preset.activationTimestamp !== "boolean") {
         throw new Error(`Profile "${name}" needs a boolean activationTimestamp.`);
+      }
+      if (preset.status !== undefined && (!validLabel(name) || !validStatus(preset.status))) {
+        throw new Error(`Invalid status for "${name}". Check the color, response header and labeled values.`);
       }
       if (preset.models !== undefined) {
         if (!Array.isArray(preset.models)) {
@@ -84,6 +103,39 @@ export default async function (pi) {
   let activation;
   const entryType = "pi-profiles.activation";
 
+  // Status follows the current provider even in unscoped sessions. A provider
+  // shared by multiple profiles needs an explicit selection to disambiguate it.
+  let statusProfiles = {};
+  let status;
+  let route;
+  let footer;
+  let awaitingResponse = false;
+
+  function profileLabel(theme) {
+    const tint = (text, color) => color ? theme.fg(color, text) : text;
+    const name = tint(status.name, status.color);
+    if (!status.header) return name;
+    return name + "→" + (route ? tint(route.label, route.color) : tint("…", "dim"));
+  }
+
+  function selectStatus(ctx, model, preferred = status?.name) {
+    if (ctx.mode !== "tui") return;
+    const candidates = Object.entries(statusProfiles).filter(([, p]) => getPresetProvider(p) === model?.provider);
+    const [name, preset] = candidates.find(([key]) => key === preferred) ??
+      (candidates.length === 1 ? candidates[0] : []);
+    awaitingResponse = false;
+    route = undefined;
+    if (preset?.status) {
+      status = { ...preset.status, name };
+      footer ??= installProfileFooter(ctx, profileLabel);
+      footer.refresh();
+    } else if (status) {
+      footer.close();
+      footer = undefined;
+      status = undefined;
+    }
+  }
+
   // Only an explicit selection starts a new interval. Forks copy branch entries
   // but have a different session ID. A plain resume can restore the original time.
   function recordSelection(ctx, preset) {
@@ -95,9 +147,24 @@ export default async function (pi) {
   }
 
   pi.on("before_provider_headers", ({ headers }, ctx) => {
-    if (!activation || activation.model !== `${ctx.model?.provider}/${ctx.model?.id}`) return;
-    if (activation.sessionId !== ctx.sessionManager.getSessionId()) return;
-    headers["x-profile-activated-at"] = String(activation.at);
+    if (activation && activation.model === `${ctx.model?.provider}/${ctx.model?.id}` &&
+      activation.sessionId === ctx.sessionManager.getSessionId()) {
+      headers["x-profile-activated-at"] = String(activation.at);
+    }
+    if (status?.header) {
+      awaitingResponse = true;
+      route = undefined;
+      footer.refresh();
+    }
+  });
+
+  pi.on("after_provider_response", response => {
+    // A failed attempt may be retried. Only show configured labels for a 2xx.
+    if (!awaitingResponse || response.status < 200 || response.status >= 300) return;
+    awaitingResponse = false;
+    const value = response.headers[status.header.toLowerCase()];
+    route = value && Object.hasOwn(status.values, value) ? status.values[value] : undefined;
+    footer.refresh();
   });
 
   pi.registerFlag("profile", { type: "string", description: "Select a model, thinking, and provider preset" });
@@ -188,12 +255,22 @@ export default async function (pi) {
       ? saved : undefined;
   }
 
-  pi.on("session_tree", (_, ctx) => restoreActivation(ctx));
+  pi.on("session_tree", (_, ctx) => {
+    restoreActivation(ctx);
+    selectStatus(ctx, ctx.model);
+  });
 
   pi.on("session_start", async (event, ctx) => {
     restoreActivation(ctx);
     const name = pi.getFlag("profile");
-    if (typeof name !== "string") return;
+    if (typeof name !== "string") {
+      // Plain Pi sessions still work without a presets file.
+      if (ctx.mode === "tui") {
+        statusProfiles = await readProfiles().catch(() => ({}));
+        selectStatus(ctx, ctx.model);
+      }
+      return;
+    }
 
     try {
       const profiles = await readProfiles();
@@ -206,6 +283,8 @@ export default async function (pi) {
       if (reapply) await selectProfile(ctx, preset, name, reapply);
       if (event.reason === "startup") recordSelection(ctx, preset);
       activePreset = preset;
+      statusProfiles = profiles;
+      selectStatus(ctx, ctx.model, name);
     } catch (error) {
       if (ctx.hasUI) {
         ctx.ui.notify(error.message, "error");
@@ -220,13 +299,15 @@ export default async function (pi) {
     }
   });
 
-  pi.on("session_shutdown", (event) => {
+  pi.on("session_shutdown", (event, ctx) => {
+    selectStatus(ctx, undefined);
     if (event.reason !== "reload") return;
     for (const provider of hiddenProviders) showProvider(provider);
     if (filteredProvider !== undefined) showProvider(filteredProvider);
   });
 
-  pi.on("model_select", ({ model }) => {
+  pi.on("model_select", ({ model }, ctx) => {
+    selectStatus(ctx, model);
     if (!activePreset?.models || model.provider !== getPresetProvider(activePreset)) return;
     const thinking = getPresetThinking(activePreset, model);
     if (thinking !== undefined) pi.setThinkingLevel(thinking);
@@ -262,6 +343,8 @@ export default async function (pi) {
         }
         recordSelection(ctx, preset);
         if (scoped) activePreset = preset;
+        statusProfiles = profiles;
+        selectStatus(ctx, ctx.model, name);
         ctx.ui.notify(`${name} · ${preset.model} · ${pi.getThinkingLevel()}`, "info");
       } catch (error) {
         ctx.ui.notify(error.message, "error");

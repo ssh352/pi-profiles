@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- Set `status` on a profile to show its name once beside the model in Pi's terminal footer, with an optional theme color.
+- Map response header values to colored upstream labels. Each request starts with a dim ellipsis until a successful response identifies a configured upstream.
+- Status follows profile and model changes. Resuming a session can recover the indicator from an unambiguous provider without renewing its activation.
+- Incompatible footer layouts trigger a persistent warning. Other extensions' status messages keep their usual place.
+
 ## 0.3.0
 
 - Set `activationTimestamp` to `true` to send the profile's selection time in `X-Profile-Activated-At` for its model. The timestamp follows the active session branch across `/tree` navigation and reloads.

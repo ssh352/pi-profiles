@@ -4,13 +4,14 @@
 //   node --test test/            # uses `pi` on PATH
 //   PI_BIN=/path/to/pi node --test test/
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 const extensionDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const piBin = process.env.PI_BIN ?? "pi";
@@ -25,13 +26,14 @@ const skip = available ? undefined : `no pi binary (${piBin}); set PI_BIN`;
 let server;
 let baseUrl;
 const requests = [];
+const mockReplies = [];
 
 before(async () => {
   if (!available) return;
   server = createServer((request, response) => {
     let body = "";
     request.on("data", (chunk) => (body += chunk));
-    request.on("end", () => {
+    request.on("end", async () => {
       let model = "unknown";
       try {
         model = JSON.parse(body).model ?? model;
@@ -45,6 +47,14 @@ before(async () => {
           model,
           choices: [{ index: 0, delta, finish_reason: finish }],
         })}\n\n`;
+      const { status = 200, route, delay } = mockReplies.shift() ?? {};
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (route) response.setHeader("X-Test-Route", route);
+      if (status !== 200) {
+        response.writeHead(status, { "content-type": "application/json", "retry-after-ms": "20" });
+        response.end(JSON.stringify({ error: { message: "Mock provider error" } }));
+        return;
+      }
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       response.write(chunk({ role: "assistant", content: `MOCK-OK ${model}` }, null));
       response.write(chunk({}, "stop"));
@@ -166,7 +176,10 @@ function startRpc(agentDir, args) {
       waiters.push(waiter);
     });
 
-  return { request, mark, waitFor, stop: () => child.kill() };
+  const statuses = (from = 0) => events.slice(from)
+    .filter(e => e.method === "setStatus" && e.statusKey === "pi-profiles")
+    .map(e => e.statusText === undefined ? undefined : stripVTControlCharacters(e.statusText));
+  return { request, mark, waitFor, statuses, stop: () => child.kill() };
 }
 
 async function availableModels(rpc) {
@@ -640,6 +653,228 @@ test("tree navigation restores the branch activation and preserves a later clear
     );
   } finally {
     rpc?.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function statusFixture(extraProfiles = {}) {
+  const dir = await fixture();
+  await writeFile(join(dir, "profile-presets.json"), JSON.stringify({
+    paid: { model: "pa/pa-one", status: { color: "warning" } },
+    ...extraProfiles,
+    auto: {
+      model: "pb/pb-one", activationTimestamp: true,
+      status: {
+        header: "X-Test-Route",
+        values: {
+          "upstream-a": { label: "A", color: "warning" },
+          "upstream-b": { label: "B", color: "success" },
+        },
+      },
+    },
+  }));
+  return dir;
+}
+
+// Exercise the real Pi footer in a private tmux server. No access to the
+// developer's running panes or providers is needed.
+const skipUI = skip ?? (spawnSync("tmux", ["-V"]).status === 0 ? undefined : "tmux unavailable");
+
+function startTui(t, dir, args, before = []) {
+  const socket = `pi-profiles-${process.pid}-${Date.now()}`;
+  const env = { ...process.env, PI_CODING_AGENT_DIR: dir, PI_OFFLINE: "1", TERM: "xterm-256color" };
+  delete env.TMUX;
+  const tmux = (...args) => execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...args], {
+    cwd: dir, env, encoding: "utf8", timeout: 5000,
+  });
+  tmux("new-session", "-d", "-x", "110", "-y", "28", "-c", dir,
+    piBin, ...before, "-e", extensionDir, "--no-tools", ...args);
+  t.after(async () => {
+    mockReplies.length = 0;
+    try { tmux("kill-server"); } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+  return {
+    send(text) { tmux("send-keys", "-l", text); tmux("send-keys", "Enter"); },
+    cycleModel() { tmux("send-keys", "C-p"); },
+    resize(width) { tmux("resize-window", "-x", String(width)); },
+    async wait(check) {
+      let rows;
+      const passed = await until(() => {
+        rows = tmux("capture-pane", "-p").trimEnd().split("\n");
+        return check(rows.at(-1), rows);
+      });
+      assert.ok(passed, `Unexpected footer:\n${rows.slice(-5).join("\n")}`);
+      return rows;
+    },
+  };
+}
+
+test("shows the confirmed upstream inline and resets on each request", { skip: skipUI }, async t => {
+  const dir = await statusFixture();
+  await writeFile(join(dir, "settings.json"), JSON.stringify({ retry: { provider: { maxRetries: 1 } } }));
+  const tui = startTui(t, dir, ["--profile", "auto", "--no-session"]);
+  const shows = label => line => line.includes(`(auto→${label}) pb-one`);
+  await tui.wait(shows("…"));
+  mockReplies.push({ route: "upstream-a" });
+  tui.send("hi");
+  await tui.wait(shows("A"));
+  assert.match(requests.at(-1).activated, /^\d{10}$/);
+
+  mockReplies.push({ route: "upstream-a", status: 429 }, { route: "upstream-b", delay: 600 });
+  tui.send("retry");
+  await tui.wait(shows("…"));
+  await tui.wait(shows("B"));
+  for (const reply of [{}, { route: "constructor" }, { route: "upstream-a", status: 400 }]) {
+    const count = requests.length;
+    mockReplies.push(reply);
+    tui.send("unknown");
+    await tui.wait(line => requests.length > count && shows("…")(line));
+  }
+  tui.resize(35);
+  await tui.wait(line => line.length <= 35 && line.includes("(auto→…)"));
+});
+
+for (const mode of ["fullscreen", "regular"]) {
+  test(`profile label survives model changes, clears on switch and returns on /new (${mode})`, { skip: skipUI }, async t => {
+    const dir = await fixture();
+    await writeFile(join(dir, "profile-presets.json"), JSON.stringify({
+      paid: { model: "pa/pa-one", status: { color: "warning" } },
+      plain: { model: "pb/pb-one" },
+    }));
+    const tui = startTui(t, dir, ["--tui-mode", mode, "--profile", "paid", "--no-session"]);
+    await tui.wait(line => line.includes("(paid) pa-one"));
+    tui.cycleModel();
+    await tui.wait(line => line.includes("(paid) pa-two"));
+    tui.send("/profile plain");
+    await tui.wait(line => line.includes("pb-one") && !line.includes("(paid)"));
+    tui.send("/new");
+    await tui.wait(line => line.includes("(paid) pa-one"));
+  });
+}
+
+test("implicit resume and unscoped /profile replace Pi's optional provider exactly once", { skip: skipUI }, async t => {
+  const dir = await statusFixture();
+  const session = await run(dir, ["--profile", "auto", "-p", "hi"]);
+  assert.equal(session.code, 0, session.stderr);
+  const activated = requests.at(-1).activated;
+  const [path] = await findSessionFiles(join(dir, "sessions"));
+  const tui = startTui(t, dir, ["--session", path]);
+  await tui.wait(line => line.includes("(auto→…) pb-one") && !line.includes("(pb)"));
+  mockReplies.push({ route: "upstream-b" });
+  tui.send("hi");
+  await tui.wait(line => line.includes("(auto→B) pb-one"));
+  assert.equal(requests.at(-1).activated, activated);
+  tui.send("/profile paid");
+  await tui.wait(line => line.includes("(paid) pa-one") && !line.includes("(pa)"));
+  tui.send("/profile auto");
+  await tui.wait(line => line.includes("(auto→…) pb-one"));
+});
+
+test("shared providers require an explicit choice and failed switches keep it", { skip: skipUI }, async t => {
+  const dir = await fixture();
+  await writeFile(join(dir, "profile-presets.json"), JSON.stringify({
+    paid: { model: "pa/pa-one", status: {} },
+    plain: { model: "pa/pa-one" },
+    missing: { model: "pb/missing" },
+  }));
+  const tui = startTui(t, dir, ["--model", "pa/pa-one", "--no-session"]);
+  await tui.wait(line => line.includes("(pa) pa-one") && !line.includes("(paid)"));
+  tui.send("/profile paid");
+  await tui.wait(line => line.includes("(paid) pa-one"));
+  tui.send("/profile missing");
+  await tui.wait((line, rows) => line.includes("(paid) pa-one") && rows.some(row => row.includes("unavailable")));
+  tui.send("/profile plain");
+  await tui.wait(line => line.includes("(pa) pa-one") && !line.includes("(paid)"));
+});
+
+test("incompatible footer shows a persistent warning only, and a fixed reload clears it", { skip: skipUI }, async t => {
+  const dir = await statusFixture();
+  const first = join(dir, "different-footer.js");
+  // A different component owns the footer. It displays extension statuses.
+  await writeFile(first, `
+    export default function(pi) {
+      pi.on("session_start", (_, ctx) => {
+        ctx.ui.setFooter((_, __, data) => ({
+          invalidate() {},
+          render: () => ["Other footer", ...data.getExtensionStatuses().values()],
+        }));
+      });
+    }
+  `);
+  const tui = startTui(t, dir, ["--profile", "auto", "--no-session"], ["-e", first]);
+  const warning = (line, rows) => line.includes("Inline footer incompatible") && rows.at(-2) === "Other footer";
+  await tui.wait(warning);
+  const count = requests.length;
+  mockReplies.push({ route: "upstream-a" });
+  tui.send("hi");
+  await tui.wait((line, rows) => requests.length > count && rows.some(r => r.includes("MOCK-OK")) && warning(line, rows));
+  assert.match(requests.at(-1).activated, /^\d{10}$/);
+  tui.send("/profile paid");
+  await tui.wait((line, rows) => rows.some(r => r.includes("paid ·")) && warning(line, rows));
+  await writeFile(first, "export default function() {}");
+  tui.send("/reload");
+  await tui.wait(line => line.includes("(paid) pa-one"));
+});
+
+for (const invalidLine of ["different", "0%    extra    pb-one"]) {
+  test(`unexpected footer "${invalidLine}" warns once and recovers after a status-less selection`, { skip: skipUI }, async t => {
+    const dir = await statusFixture({ plain: { model: "pa/pa-one" } });
+    const first = join(dir, "changing-footer.js");
+    // Simulate a new version of Pi with the same component class and a changed layout.
+    await writeFile(first, `
+      import { FooterComponent } from "@earendil-works/pi-coding-agent";
+      export default function(pi) {
+        let changed = false;
+        pi.on("before_provider_headers", () => { changed = true; });
+        pi.on("session_start", (_, ctx) => {
+          ctx.ui.setFooter(() => Object.assign(Object.create(FooterComponent.prototype), {
+            render: () => ["Test footer", changed ? ${JSON.stringify(invalidLine)} : "0%    pb-one"],
+          }));
+        });
+      }
+    `);
+    const tui = startTui(t, dir, ["--profile", "auto", "--no-session"], ["-e", first]);
+    await tui.wait(line => line.includes("(auto→…) pb-one"));
+    mockReplies.push({ route: "upstream-a", delay: 300 });
+    tui.send("hi");
+    const rows = await tui.wait((line, rows) =>
+      line.includes("Inline footer incompatible") && rows.at(-2).includes("pb-one") &&
+      rows.some(row => row.includes("MOCK-OK")));
+    assert.ok(rows.at(-3).includes("pi-profiles-test-"));
+    assert.equal(rows.filter(row => row.includes("Inline footer incompatible")).length, 1);
+    assert.ok(!rows.at(-2).includes("auto→"));
+    assert.match(requests.at(-1).activated, /^\d{10}$/);
+
+    tui.send("/profile plain");
+    await tui.wait((line, rows) => line.includes("pa-one") && !rows.some(row => row.includes("Inline footer incompatible")));
+    tui.send("/profile auto");
+    await tui.wait(line => line.includes("(auto→…) pb-one"));
+  });
+}
+
+test("profile indicators do not emit status lines in RPC mode", { skip }, async () => {
+  const dir = await statusFixture();
+  const rpc = startRpc(dir, ["--profile", "auto"]);
+  try {
+    await rpc.request("prompt", { message: "hi" });
+    await rpc.waitFor(e => e.type === "agent_settled");
+    assert.deepEqual(rpc.statuses(), []);
+  } finally {
+    rpc.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("rejects a response header without allowlisted labels", { skip }, async () => {
+  const dir = await fixture();
+  try {
+    await writeFile(join(dir, "profile-presets.json"), JSON.stringify({
+      bad: { model: "pa/pa-one", status: { header: "X-Test-Route" } },
+    }));
+    const { code, stderr } = await run(dir, ["--profile", "bad", "-p", "hi"]);
+    assert.equal(code, 1);
+    assert.match(stderr, /Invalid status for "bad"/);
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
